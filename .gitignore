@@ -1,0 +1,26 @@
+# Entorno y secretos
+.env
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Artefactos locales de MLflow: el registro vive en el proyecto de modelado
+mlflow.db
+mlruns/
+mlartifacts/
+
+# Logs del servicio, cuando se configura CARPETA_LOGS
+logs/
+*.log
+
+# Editor y sistema operativo
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

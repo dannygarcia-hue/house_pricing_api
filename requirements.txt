@@ -1,0 +1,35 @@
+# Dependencias de house_pricing_api
+#
+# Versiones fijadas a las instaladas y verificadas. Igual que en el proyecto de
+# modelado, este archivo es la fuente de verdad: toda librería que entre al entorno se
+# agrega aquí en el mismo paso, con versión fijada.
+
+# --- Servicio HTTP ---
+fastapi==0.162.0
+uvicorn==0.54.0
+pydantic==2.14.3         # llega con fastapi, pero se importa directamente en esquemas.py
+
+# --- Acceso al modelo ---
+# Arrastra un árbol de dependencias grande y propio (flask, sqlalchemy, pyarrow...) que
+# no se fija aquí: las resuelve pip a partir de esta versión.
+mlflow==3.18.0           # cliente del Model Registry y carga del modelo por alias
+
+# --- Calidad de código ---
+pytest==9.2.0
+httpx==0.28.1            # requerido por fastapi.testclient
+ruff==0.17.3
+
+# --- El paquete del proyecto de modelado ---
+#
+# `house_pricing` aporta la validación de entrada y el control de calidad de las
+# predicciones, y NO está publicado en PyPI. No se declara como línea de este archivo a
+# propósito: una ruta local no es reproducible y el repositorio es privado, así que
+# `pip install -r requirements.txt` fallaría para cualquiera sin acceso.
+#
+# Se instala aparte, con una de estas dos formas:
+#
+#   pip install -e ../house_pricing                                   # desarrollo
+#   pip install git+https://github.com/dannygarcia-hue/house_pricing.git   # con acceso
+#
+# El paso pendiente para cerrar esto es publicar `house_pricing` como wheel en un
+# índice al que el despliegue tenga acceso.
