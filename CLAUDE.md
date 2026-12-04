@@ -8,11 +8,17 @@ escrito para quien va a **usar** el servicio; este archivo, para quien va a **ca
 Servicio HTTP que expone en línea el modelo de predicción de precios de vivienda del
 proyecto `house_pricing` (Kaggle House Prices / Ames Iowa, regresión tabular).
 
-**Estado al 2026-11-26:** esqueleto operativo, verificado. Levanta y responde `/health`,
-`/ready`, `/version` y `/openapi.json`. **El endpoint de predicción no existe todavía** —
-es el siguiente trabajo. 9 pruebas, `ruff` limpio.
+**Estado al 2026-12-03:** servicio funcional, verificado contra uvicorn y no solo con
+`TestClient`. Expone `/health`, `/ready`, `/version`, `/openapi.json`, `/docs`,
+`POST /saludar` y **`POST /api/v1/predict_one_row`**, que ya predice: la primera fila de
+`data/raw/test.csv` (`Id` 1461) vale 117 930.89 USD con el champion v1. 55 pruebas,
+`ruff` limpio.
 
-Creado el 2026-11-26 en un solo commit. Remoto:
+Los tiempos medidos, que conviene conocer antes de dudar de un cuelgue: la primera
+llamada a `/ready` tarda unos 4 s y la primera predicción unos 7 s, porque ahí se importa
+MLflow, se abre la base y se carga el modelo. Las siguientes, décimas de segundo.
+
+Creado el 2026-11-26. Remoto:
 <https://github.com/dannygarcia-hue/house_pricing_api> (**público**).
 
 ## 2. Lo que no es visible desde este código
@@ -55,6 +61,17 @@ conda run -n env_house_pricing --no-capture-output <comando>
 
 **Trampa nº 3 — `pydantic-settings` no está instalado** y es deliberado: ver §5.
 
+**Trampa nº 4 — `make` puede no estar instalado.** En la máquina donde se escribió esto
+no lo está: ni en Windows, ni en el entorno conda, ni dentro de WSL. El `Makefile` es
+correcto, pero sin intérprete los comandos de §4 no corren. Mientras no se instale, hay
+que invocar a mano lo que cada objetivo envuelve, por ejemplo:
+
+```bash
+conda run -n env_house_pricing --no-capture-output ruff check .
+conda run -n env_house_pricing --no-capture-output python -m pytest
+conda run -n env_house_pricing --no-capture-output python -m uvicorn app.main:app --port 8000
+```
+
 ## 4. Comandos
 
 ```bash
@@ -83,11 +100,15 @@ Están razonadas en los docstrings de cada módulo y en el mensaje del primer co
 | **Sin CORS** por defecto | Un API en línea no debe abrirse a cualquier origen por omisión; se habilita con `ORIGENES_PERMITIDOS` |
 | Fábrica `crear_app()` en vez de app construida al importar | Las pruebas crean instancias con distinta configuración sin pelear con el estado global |
 | Un fallo al cargar el modelo **no aborta el arranque** | Un contenedor en pie que se reporta no listo es más diagnosticable que uno en bucle de reinicio |
+| El cuerpo de `/predict_one_row` son las **79 columnas crudas**, no las 30 features del modelo | Es la fila tal como viene de `data/raw/test.csv`, así que quien pruebe el API copia y pega sin preparar nada. El pipeline descarta lo que no usa |
+| Esas 79 columnas se **declaran en `app/columnas.py`**, no se leen de `../house_pricing` | Las dos fuentes posibles viven en el repo hermano, que no existe dentro de un contenedor: un esquema que dependiera de ellas se rompería al desplegar. El dataset de Ames es cerrado y sus columnas no cambian. Lo que **sí** se consulta en caliente es qué features pide el modelo, que salen de su firma en el registro |
+| El esquema de entrada se genera con **`pydantic.create_model`** | Tres columnas empiezan por dígito (`1stFlrSF`, `2ndFlrSF`, `3SsnPorch`) y no son identificadores válidos de Python |
+| Hay un manejador propio de **`RequestValidationError`** | Sin él FastAPI contesta el 422 con su forma por omisión, que no es la que el API declara en su OpenAPI, y repite el cuerpo entero dentro de `input`. La forma del error es del API, no de cada endpoint |
 
 ## 6. Convenciones
 
 - **Código, docstrings y comentarios en español.** Las rutas HTTP, en inglés
-  (`/health`, `/ready`, `/predict`), que es la convención del medio.
+  (`/health`, `/ready`, `/predict_one_row`), que es la convención del medio.
 - **Firmas tipadas** en parámetros y retornos, con docstrings que incluyan `Args`,
   `Returns` y `Raises` cuando aplique. PEP 8.
 - **`ruff` con línea de 99** y las reglas `I`, `B`, `BLE`, `UP`, `RUF` (ver
@@ -102,21 +123,24 @@ Están razonadas en los docstrings de cada módulo y en el mensaje del primer co
 
 ## 7. Trabajo pendiente, en orden
 
-1. **`POST /api/v1/predict`.** Va en `app/rutas/predicciones.py`, montado con
-   `app.include_router(predicciones.router, prefix=config.prefijo_api)` — el punto exacto
-   está marcado con un comentario en `app/main.py`. Los esquemas Pydantic deben derivarse
-   de `../house_pricing/data/processed/features_seleccionadas.yaml` (30 features), para
-   que el contrato del API y las columnas que el pipeline espera no puedan
-   desincronizarse. Inyectar el modelo con `Depends(obtener_modelo)`, que ya existe, y
-   usar el modo `estricto=True` de la biblioteca, que es el adecuado para un endpoint.
-2. **Contenedor.** Está pendiente por una razón concreta: `house_pricing` no está en PyPI
+El endpoint de predicción, que era el punto 1, **ya está hecho**: quedó como
+`POST /api/v1/predict_one_row` en `app/rutas/predicciones.py`. Dos cosas salieron
+distintas de como este archivo las había previsto, y las razones están en §5: el nombre
+lleva el sufijo `_one_row` porque predice una sola vivienda, y el contrato son las 79
+columnas crudas en vez de las 30 features leídas del repo hermano.
+
+1. **Contenedor.** Está pendiente por una razón concreta: `house_pricing` no está en PyPI
    y su repositorio es privado, así que `pip install` dentro de la imagen no funciona. Las
    tres salidas posibles están en el README; la más limpia es publicar un wheel en un
    índice accesible. **No improvisar un Dockerfile que dependa de rutas de esta máquina.**
-3. **Servidor de MLflow con Postgres y almacén de objetos.** SQLite admite un solo
+2. **Servidor de MLflow con Postgres y almacén de objetos.** SQLite admite un solo
    escritor y el archivo es local: sirve para desarrollo, no para un servicio.
-4. **Autenticación y límite de tasa.** El API es público en el repositorio y no tiene
+3. **Autenticación y límite de tasa.** El API es público en el repositorio y no tiene
    ninguno de los dos.
+4. **Predicción por lotes.** El endpoint actual recibe una vivienda por petición. Para
+   varias, la biblioteca ya acepta una lista de registros; lo que falta es decidir el
+   contrato y qué hacer con una fila mala en medio del lote, que es justo el caso en que
+   `estricto=False` tiene sentido y el de una sola fila no.
 
 ## 8. Qué no hacer
 
@@ -151,11 +175,24 @@ Están razonadas en los docstrings de cada módulo y en el mensaje del primer co
 No basta con que el código parezca correcto:
 
 ```bash
-make verificar                                   # lint + 9 pruebas
+make verificar                                   # lint + 55 pruebas
 make servir                                      # y golpear los endpoints de verdad
 curl -s localhost:8000/ready | python -m json.tool
 ```
 
-`/ready` debe devolver 200 con el alias resuelto a una versión. La **primera** llamada
-tarda unos 7 segundos (ahí se importa MLflow y se abre la base); las siguientes, decenas
-de milisegundos.
+`/ready` debe devolver 200 con el alias resuelto a una versión.
+
+**Las pruebas no bastan.** Usan `TestClient`, que llama a la app en proceso: no arranca
+uvicorn ni genera el OpenAPI que verá quien consuma el API. El defecto del 422 —forma
+declarada distinta de la devuelta— pasó 47 pruebas en verde y solo apareció al golpear el
+servidor de verdad. Así que hay que levantarlo y mandar una fila real:
+
+```bash
+curl -s -X POST localhost:8000/api/v1/predict_one_row \
+  -H "Content-Type: application/json" --data-binary @fila.json | python -m json.tool
+```
+
+Y comprobar también un error, no solo el camino feliz: al quitarle una columna al cuerpo,
+la respuesta debe ser un 422 con `codigo`, `mensaje` y `detalle` —la forma de
+`RespuestaError`— y **no** debe traer la clave `detail` de FastAPI ni repetir la fila
+recibida.

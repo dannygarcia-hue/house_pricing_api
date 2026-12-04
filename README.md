@@ -3,9 +3,10 @@
 Servicio HTTP que expone en línea el modelo de predicción de precios de vivienda
 entrenado en [house_pricing](https://github.com/dannygarcia-hue/house_pricing).
 
-**Estado:** esqueleto operativo. El servicio levanta y expone sus endpoints de
-operación (`/health`, `/ready`, `/version`) y su documentación OpenAPI. **El endpoint de
-predicción todavía no existe**: es el siguiente paso.
+**Estado:** funcional. El servicio levanta, expone sus endpoints de operación
+(`/health`, `/ready`, `/version`), su documentación OpenAPI y **`POST
+/api/v1/predict_one_row`**, que predice el precio de una vivienda a partir de su fila
+cruda del dataset de Ames.
 
 ## Cómo obtiene el modelo
 
@@ -103,7 +104,50 @@ La documentación interactiva queda en <http://localhost:8000/docs> y el esquema
 | GET | `/ready` | Prueba de preparación. Consulta el registro y devuelve **503** si el alias no resuelve. |
 | GET | `/version` | Versión del servicio, de Python, de las dependencias que importan y del modelo servido. |
 | GET | `/docs` · `/openapi.json` | Documentación y esquema, generados por FastAPI. |
-| POST | `/api/v1/predict` | **Pendiente.** Predicción en línea. |
+| POST | `/api/v1/predict_one_row` | Predice el precio de **una** vivienda. Cuerpo: la fila cruda con sus 79 columnas. |
+| POST | `/saludar` | Ejemplo de ruta. No toca el modelo ni el registro, así que funciona en un clon recién hecho. |
+
+### Predecir
+
+El cuerpo es la fila cruda **completa**, igual que viene de `data/raw/test.csv`: las 79
+columnas más un `Id` opcional. Un valor puede ir en `null` cuando el dato no existe —el
+pipeline lo imputa—, pero la clave tiene que estar. De esas 79 columnas el modelo usa
+30: el resto las descarta el pipeline, no el contrato del endpoint.
+
+```bash
+curl -s -X POST localhost:8000/api/v1/predict_one_row   -H "Content-Type: application/json"   --data-binary @fila.json
+```
+
+```json
+{
+  "uuid": "4af0d320-ad52-4670-9a62-f809f0babc94",
+  "Id": 1461,
+  "SalePrice": 117930.89,
+  "timestamp": "2026-12-04T00:35:27Z"
+}
+```
+
+La **primera** petición tarda unos 7 segundos: ahí se importa MLflow, se abre la base y
+se carga el modelo. Las siguientes, décimas de segundo.
+
+El filtrado y el **reordenado** de las columnas los hace la biblioteca del proyecto de
+modelado, no este servicio. No es un detalle de estilo: varios transformadores del
+pipeline operan por posición, así que unas columnas desordenadas darían predicciones
+plausibles y equivocadas, el peor tipo de error porque no se nota.
+
+### Errores
+
+Todos tienen la misma forma, para que el cliente no tenga que adivinar:
+
+```json
+{ "codigo": "entrada_invalida", "mensaje": "La entrada no cumple el contrato", "detalle": "GrLivArea: Field required" }
+```
+
+| HTTP | `codigo` | Cuándo |
+|---|---|---|
+| 422 | `entrada_invalida` | Al cuerpo le falta una columna, sobra una clave o un valor es de otro tipo. |
+| 500 | `salida_incoherente` | La predicción no superó el control de calidad: nula, no finita o fuera del rango plausible (10 000 – 1 500 000 USD). El endpoint se niega a devolver un número roto. |
+| 503 | `registro_no_alcanzable` · `modelo_no_disponible` · `biblioteca_no_disponible` | El proceso está vivo pero no puede predecir. Reintentar después. |
 
 La distinción entre `/health` y `/ready` no es decorativa. Un orquestador usa la primera
 para decidir si **reinicia** el contenedor y la segunda para decidir si le **manda
@@ -141,14 +185,19 @@ house_pricing_api/
 │   ├── configuracion.py     Variables de entorno -> dataclass inmutable, memorizada
 │   ├── dependencias.py      Consulta del alias y carga del modelo (lru_cache)
 │   ├── esquemas.py          Modelos Pydantic de entrada y salida
+│   ├── columnas.py          Las 79 columnas crudas de Ames, con tipo y descripción
 │   ├── errores.py           Excepciones -> códigos HTTP (422 / 500 / 503)
 │   ├── observabilidad.py    Logging a stdout y X-Request-ID por petición
 │   └── rutas/
 │       ├── __init__.py
-│       └── salud.py         /health, /ready, /version
+│       ├── salud.py         /health, /ready, /version
+│       ├── saludo.py        /saludar, ruta de ejemplo
+│       └── predicciones.py  /api/v1/predict_one_row
 ├── tests/
 │   ├── conftest.py          Clientes de prueba, con y sin registro alcanzable
-│   └── test_salud.py        9 pruebas de los endpoints de operación
+│   ├── test_salud.py        Endpoints de operación
+│   ├── test_saludo.py       Ruta de ejemplo
+│   └── test_predicciones.py Contrato de entrada, forma del error y predicción
 ├── .env.ejemplo             Plantilla de configuración, sin credenciales
 ├── Makefile                 instalar · servir · probar · lint · verificar
 ├── pyproject.toml           Configuración de ruff y pytest
@@ -181,17 +230,13 @@ degradación a 503 cuando el registro no responde.
 
 ## Siguiente paso
 
-1. **Endpoint `POST /api/v1/predict`.** Esquemas Pydantic derivados de
-   `data/processed/features_seleccionadas.yaml` del proyecto de modelado, para que el
-   contrato del API y las columnas que el pipeline espera no puedan desincronizarse.
-   Modo `estricto=True`, que es el adecuado para un endpoint.
-2. **Contenedor.** Queda fuera de este paso porque depende de una decisión pendiente:
+1. **Contenedor.** Queda fuera de este paso porque depende de una decisión pendiente:
    `house_pricing` no está publicado en PyPI y su repositorio es privado, así que
    `pip install` dentro de la imagen no funciona sin resolver eso antes. Las tres
    salidas son publicar un wheel en un índice accesible, compartir el contexto de build
    entre los dos repositorios, o apoyarse en que el artefacto de MLflow ya trae el
    paquete dentro (`code_paths`) y no instalar `house_pricing` en la imagen.
-3. **Servidor de MLflow con base de datos y almacén de objetos.** SQLite admite un solo
+2. **Servidor de MLflow con base de datos y almacén de objetos.** SQLite admite un solo
    escritor y el archivo es local: sirve para desarrollo, no para un servicio.
 
 ## Problemas conocidos
@@ -206,3 +251,12 @@ visible en `/ready` y `/version` en vez de un contenedor que muere en el arranqu
 **El proceso muere sin excepción de Python.** Es el PATH de DLLs de BLAS: se invocó el
 `python.exe` del entorno sin activarlo. Usar `conda run -n env_house_pricing
 --no-capture-output`.
+
+**`make: command not found`.** Windows no trae `make`. Se instala con
+`conda install -c conda-forge make`, o se invoca a mano lo que cada objetivo envuelve:
+
+```bash
+conda run -n env_house_pricing --no-capture-output ruff check .
+conda run -n env_house_pricing --no-capture-output python -m pytest
+conda run -n env_house_pricing --no-capture-output python -m uvicorn app.main:app --port 8000
+```
