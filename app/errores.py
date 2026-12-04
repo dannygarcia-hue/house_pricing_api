@@ -9,6 +9,10 @@ fueron diseñadas para esto.
 | `SalidaIncoherente`  | 500  | El modelo produjo algo implausible               |
 | `ModeloNoDisponible` | 503  | No se pudo obtener el modelo; reintentar después |
 
+A eso se suman dos errores propios del servicio: `RegistroNoAlcanzable`, cuando MLflow
+no responde, y `BibliotecaNoDisponible`, cuando el paquete `house_pricing` no está
+instalado. Los dos son 503: el proceso está vivo pero no puede atender predicciones.
+
 La importación de `house_pricing` se hace de forma tolerante: si el paquete no está
 instalado, el servicio todavía arranca y responde `/health`, y `/ready` lo reporta como
 no listo. Es la diferencia entre un contenedor que falla con un diagnóstico claro y uno
@@ -45,6 +49,23 @@ class RegistroNoAlcanzable(ErrorDeServicio):
         super().__init__(
             codigo="registro_no_alcanzable",
             mensaje="No se pudo consultar el registro de modelos",
+            http=503,
+            detalle=detalle,
+        )
+
+
+class BibliotecaNoDisponible(ErrorDeServicio):
+    """El paquete `house_pricing` no está instalado en este entorno.
+
+    Sin él no hay validación de entrada ni control de calidad de la salida, y el
+    servicio no debe predecir: reimplementar esa lógica aquí es justo lo que el diseño
+    evita. Los endpoints de operación siguen respondiendo.
+    """
+
+    def __init__(self, detalle: str | None = None) -> None:
+        super().__init__(
+            codigo="biblioteca_no_disponible",
+            mensaje="El paquete house_pricing no está instalado en el servicio",
             http=503,
             detalle=detalle,
         )

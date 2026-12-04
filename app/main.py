@@ -18,7 +18,7 @@ from app.configuracion import obtener_configuracion
 from app.dependencias import cargar_modelo
 from app.errores import RegistroNoAlcanzable, registrar_manejadores
 from app.observabilidad import configurar_logging, registrar_middleware
-from app.rutas import salud
+from app.rutas import predicciones, salud, saludo
 
 registro = logging.getLogger(__name__)
 
@@ -28,8 +28,10 @@ Predicción de precios de vivienda en línea.
 El modelo se obtiene del Model Registry de MLflow por alias, de modo que promover un
 challenger a champion no requiere redesplegar este servicio.
 
-El endpoint de predicción se agrega en el siguiente paso; por ahora el servicio expone
-solo sus endpoints de operación.
+`POST /api/v1/predict_one_row` predice el precio de una vivienda a partir de su fila
+cruda completa del dataset de Ames; el pipeline se queda solo con las columnas que
+necesita. Los endpoints de operación —`/health`, `/ready` y `/version`— van en la raíz y
+no se versionan.
 """
 
 
@@ -91,8 +93,8 @@ def crear_app() -> FastAPI:
     registrar_middleware(app)
     registrar_manejadores(app)
     app.include_router(salud.router)
-    # Aquí se montará el router de predicciones:
-    #     app.include_router(predicciones.router, prefix=config.prefijo_api)
+    app.include_router(saludo.router)
+    app.include_router(predicciones.router, prefix=config.prefijo_api)
     return app
 
 
