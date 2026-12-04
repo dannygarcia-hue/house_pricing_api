@@ -157,6 +157,61 @@ class TestContratoDeEntrada:
         assert cliente.post("/predict_one_row", json=FILA_CRUDA).status_code == 404
 
 
+class TestFormaDelError:
+    """Un 422 debe tener la forma que el API declara, no la de FastAPI por omisión.
+
+    Estas pruebas existen por un defecto real: la ruta declaraba `RespuestaError` en su
+    OpenAPI, pero sin un manejador de `RequestValidationError` el servicio contestaba
+    con el `{"detail": [...]}` de FastAPI. Afirmar solo el código de estado no lo
+    detectó, porque el 422 siempre fue el correcto; lo que no cuadraba era el cuerpo.
+    """
+
+    def test_el_cuerpo_tiene_las_tres_claves_del_contrato(self, cliente: TestClient) -> None:
+        cuerpo = cliente.post(RUTA, json=_sin("GrLivArea")).json()
+        assert set(cuerpo) == {"codigo", "mensaje", "detalle"}
+
+    def test_el_codigo_es_estable(self, cliente: TestClient) -> None:
+        """El cliente enruta por `codigo`, así que es parte del contrato."""
+        cuerpo = cliente.post(RUTA, json=_sin("GrLivArea")).json()
+        assert cuerpo["codigo"] == "entrada_invalida"
+
+    def test_no_devuelve_la_forma_de_fastapi(self, cliente: TestClient) -> None:
+        assert "detail" not in cliente.post(RUTA, json=_sin("GrLivArea")).json()
+
+    def test_el_detalle_nombra_el_campo_que_falla(self, cliente: TestClient) -> None:
+        cuerpo = cliente.post(RUTA, json=_sin("GrLivArea")).json()
+        assert "GrLivArea" in cuerpo["detalle"]
+
+    def test_el_detalle_no_repite_el_cuerpo_recibido(self, cliente: TestClient) -> None:
+        """Pydantic trae la fila entera en `input`; devolverla es ruido, no diagnóstico."""
+        cuerpo = cliente.post(RUTA, json=_sin("GrLivArea")).json()
+        assert "RH" not in cuerpo["detalle"]
+        assert "NAmes" not in cuerpo["detalle"]
+
+    def test_el_detalle_de_un_cuerpo_vacio_esta_recortado(self, cliente: TestClient) -> None:
+        """Un `{}` falla en las 79 columnas: el detalle no debe enumerarlas todas."""
+        cuerpo = cliente.post(RUTA, json={}).json()
+        assert "más" in cuerpo["detalle"]
+        assert len(cuerpo["detalle"]) < 1_000
+
+    def test_el_mismo_contrato_rige_en_la_ruta_de_ejemplo(self, cliente: TestClient) -> None:
+        """La forma del error es del API, no de un endpoint."""
+        respuesta = cliente.post("/saludar", json={})
+        assert respuesta.status_code == 422
+        assert set(respuesta.json()) == {"codigo", "mensaje", "detalle"}
+
+    def test_lo_que_devuelve_coincide_con_lo_que_declara(self, cliente: TestClient) -> None:
+        """El OpenAPI dice `RespuestaError` para el 422; esto lo comprueba de verdad."""
+        esquema = cliente.get("/openapi.json").json()
+        declarado = esquema["paths"][RUTA]["post"]["responses"]["422"]["content"][
+            "application/json"
+        ]["schema"]["$ref"]
+        assert declarado.endswith("/RespuestaError")
+
+        propiedades = set(esquema["components"]["schemas"]["RespuestaError"]["properties"])
+        assert propiedades == set(cliente.post(RUTA, json=_sin("GrLivArea")).json())
+
+
 class TestSinRegistro:
     """Si MLflow no responde, el endpoint debe degradarse con 503, no reventar."""
 

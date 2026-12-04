@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, status
 
-from app.esquemas import PeticionSaludo, RespuestaSaludo
+from app.esquemas import PeticionSaludo, RespuestaError, RespuestaSaludo
 
 router = APIRouter(tags=["ejemplo"])
 
@@ -31,6 +31,9 @@ PLANTILLA_SALUDO = "Hola {nombre}, un saludo"
         "estampa de tiempo en que se atendió la petición (UTC, ISO 8601). Es un ejemplo: "
         "no toca el modelo ni el registro."
     ),
+    responses={
+        422: {"model": RespuestaError, "description": "El cuerpo no cumple el contrato"},
+    },
 )
 def saludar(peticion: PeticionSaludo) -> RespuestaSaludo:
     """Construye el saludo y lo fecha.

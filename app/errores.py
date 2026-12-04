@@ -13,6 +13,15 @@ A eso se suman dos errores propios del servicio: `RegistroNoAlcanzable`, cuando 
 no responde, y `BibliotecaNoDisponible`, cuando el paquete `house_pricing` no está
 instalado. Los dos son 503: el proceso está vivo pero no puede atender predicciones.
 
+**El 422 lo produce Pydantic, no `EntradaInvalida`.** El esquema del endpoint valida el
+cuerpo completo antes de que el pipeline vea nada, así que en la práctica el rechazo
+viene de `RequestValidationError`, y `EntradaInvalida` queda como red de seguridad para
+el caso en que el pipeline pida una columna que el esquema no cubre. Por eso los dos se
+traducen a la misma forma y al mismo `codigo`: el cliente no debe tener que distinguir
+quién de los dos lo rechazó. Sin ese manejador, FastAPI responde con su forma por
+omisión —`{"detail": [...]}` con el cuerpo entero repetido en `input`— que no es la que
+el API declara en su OpenAPI.
+
 La importación de `house_pricing` se hace de forma tolerante: si el paquete no está
 instalado, el servicio todavía arranca y responde `/health`, y `/ready` lo reporta como
 no listo. Es la diferencia entre un contenedor que falla con un diagnóstico claro y uno
@@ -22,8 +31,11 @@ que muere en el arranque sin decir por qué.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.esquemas import RespuestaError
@@ -71,6 +83,35 @@ class BibliotecaNoDisponible(ErrorDeServicio):
         )
 
 
+_MAXIMO_DE_CAMPOS_EN_EL_DETALLE = 10
+
+
+def _resumir_errores(errores: Sequence[Mapping[str, Any]]) -> str:
+    """Resume los errores de validación de Pydantic en una línea legible.
+
+    Deliberadamente **no** incluye la clave `input` que trae cada error de Pydantic: en
+    este API es la fila completa de la vivienda, y devolverla multiplicaría el tamaño de
+    la respuesta para reflejarle al cliente lo que él mismo acaba de mandar.
+
+    Args:
+        errores: Lo que devuelve `RequestValidationError.errors()`.
+
+    Returns:
+        Los campos que fallaron con su motivo, separados por `; `, recortados a
+        `_MAXIMO_DE_CAMPOS_EN_EL_DETALLE` para que una petición vacía no produzca un
+        detalle con las 80 columnas.
+    """
+    partes: list[str] = []
+    for error in errores[:_MAXIMO_DE_CAMPOS_EN_EL_DETALLE]:
+        ubicacion = ".".join(str(t) for t in error.get("loc", ()) if t != "body")
+        partes.append(f"{ubicacion or '(cuerpo)'}: {error.get('msg', 'valor inválido')}")
+    resumen = "; ".join(partes)
+    omitidos = len(errores) - _MAXIMO_DE_CAMPOS_EN_EL_DETALLE
+    if omitidos > 0:
+        resumen += f"; y {omitidos} campo(s) más"
+    return resumen
+
+
 def _respuesta(codigo: str, mensaje: str, http: int, detalle: str | None) -> JSONResponse:
     """Construye la respuesta de error con la forma única del API."""
     cuerpo = RespuestaError(codigo=codigo, mensaje=mensaje, detalle=detalle)
@@ -89,6 +130,14 @@ def registrar_manejadores(app: FastAPI) -> None:
         registro.warning("%s: %s", exc.codigo, exc.detalle or exc.mensaje)
         return _respuesta(exc.codigo, exc.mensaje, exc.http, exc.detalle)
 
+    @app.exception_handler(RequestValidationError)
+    async def _manejar_cuerpo_invalido(_: Request, exc: RequestValidationError) -> JSONResponse:
+        detalle = _resumir_errores(exc.errors())
+        registro.info("cuerpo inválido: %s", detalle)
+        return _respuesta("entrada_invalida", "La entrada no cumple el contrato", 422, detalle)
+
+    # Lo que sigue depende de `house_pricing`. Se registra después y no antes a propósito:
+    # si el paquete falta, este manejador ya quedó puesto y el 422 conserva su forma.
     try:
         from house_pricing.modeling.predict import (
             EntradaInvalida,
