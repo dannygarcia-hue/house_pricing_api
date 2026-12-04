@@ -11,6 +11,7 @@ En un despliegue real se define al menos `MLFLOW_TRACKING_URI`.
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from functools import lru_cache
@@ -33,6 +34,38 @@ def _bandera(nombre: str, por_defecto: bool) -> bool:
     if valor is None:
         return por_defecto
     return valor.strip().lower() in {"1", "true", "si", "sí", "yes", "on"}
+
+
+def _entero(nombre: str, por_defecto: int, minimo: int = 1) -> int:
+    """Lee una variable de entorno entera, ignorando un valor inservible.
+
+    Una variable mal escrita no debe tumbar el arranque ni, peor, desactivar en
+    silencio un límite: se registra el descarte y se usa el valor por defecto.
+
+    Args:
+        nombre: Nombre de la variable de entorno.
+        por_defecto: Valor a usar si no está definida o no sirve.
+        minimo: Valor mínimo aceptable; por debajo se descarta.
+
+    Returns:
+        El entero configurado, o `por_defecto`.
+    """
+    valor = os.getenv(nombre, "").strip()
+    if not valor:
+        return por_defecto
+    try:
+        numero = int(valor)
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "%s=%r no es un entero: se usa %d", nombre, valor, por_defecto
+        )
+        return por_defecto
+    if numero < minimo:
+        logging.getLogger(__name__).warning(
+            "%s=%d es menor que el mínimo %d: se usa %d", nombre, numero, minimo, por_defecto
+        )
+        return por_defecto
+    return numero
 
 
 def _lista(nombre: str) -> tuple[str, ...]:
@@ -62,6 +95,7 @@ class Configuracion:
     carpeta_logs: Path | None
     cargar_modelo_al_inicio: bool
     origenes_permitidos: tuple[str, ...]
+    maximo_de_filas: int
 
     @property
     def modelo_uri(self) -> str:
@@ -95,4 +129,9 @@ def obtener_configuracion() -> Configuracion:
         # conviene activarlo para que el primer cliente no pague los ~4 s de carga.
         cargar_modelo_al_inicio=_bandera("CARGAR_MODELO_AL_INICIO", False),
         origenes_permitidos=_lista("ORIGENES_PERMITIDOS"),
+        # Cota del lote de `/predict_multiple_rows`. Existe por una razón concreta: el
+        # API es público y no tiene autenticación ni límite de tasa, así que sin cota
+        # una sola petición puede agotar la memoria del proceso. 500 filas de 79
+        # columnas son unos pocos MB y se predicen en décimas de segundo.
+        maximo_de_filas=_entero("MAXIMO_DE_FILAS", 500),
     )

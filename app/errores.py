@@ -9,9 +9,10 @@ fueron diseñadas para esto.
 | `SalidaIncoherente`  | 500  | El modelo produjo algo implausible               |
 | `ModeloNoDisponible` | 503  | No se pudo obtener el modelo; reintentar después |
 
-A eso se suman dos errores propios del servicio: `RegistroNoAlcanzable`, cuando MLflow
+A eso se suman tres errores propios del servicio: `RegistroNoAlcanzable`, cuando MLflow
 no responde, y `BibliotecaNoDisponible`, cuando el paquete `house_pricing` no está
-instalado. Los dos son 503: el proceso está vivo pero no puede atender predicciones.
+instalado —los dos son 503, porque el proceso está vivo pero no puede atender
+predicciones—, y `LoteDemasiadoGrande`, que es un 422 del contrato de entrada.
 
 **El 422 lo produce Pydantic, no `EntradaInvalida`.** El esquema del endpoint valida el
 cuerpo completo antes de que el pipeline vea nada, así que en la práctica el rechazo
@@ -110,6 +111,32 @@ def _resumir_errores(errores: Sequence[Mapping[str, Any]]) -> str:
     if omitidos > 0:
         resumen += f"; y {omitidos} campo(s) más"
     return resumen
+
+
+class LoteDemasiadoGrande(ErrorDeServicio):
+    """El lote trae más filas de las que el servicio acepta en una petición.
+
+    Es un 422 y no un 413 a propósito: para este API el tamaño del lote es parte del
+    contrato de entrada, igual que las columnas, así que comparte código de estado con
+    el resto de las violaciones del contrato. Lo que distingue el caso es el `codigo`,
+    que es lo que el cliente debe mirar para enrutar.
+
+    **No es una protección de memoria completa.** El cuerpo ya fue leído y deserializado
+    cuando esta cota se comprueba, así que acota el trabajo del modelo, no el del
+    servidor HTTP. Un límite real al tamaño del cuerpo va en el proxy o en la capa ASGI,
+    y pertenece al pendiente de autenticación y límite de tasa (§7 del CLAUDE.md).
+    """
+
+    def __init__(self, recibidas: int, maximo: int) -> None:
+        super().__init__(
+            codigo="lote_demasiado_grande",
+            mensaje="El lote trae más filas de las que el servicio acepta",
+            http=422,
+            detalle=(
+                f"se recibieron {recibidas} filas y el máximo es {maximo}; "
+                "partir el lote o ajustar MAXIMO_DE_FILAS en el servicio"
+            ),
+        )
 
 
 def _respuesta(codigo: str, mensaje: str, http: int, detalle: str | None) -> JSONResponse:

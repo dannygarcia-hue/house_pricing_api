@@ -1,7 +1,10 @@
 """Esquemas de entrada y salida del API.
 
 Tres grupos: los de operación (salud, preparación, versión), los del endpoint de
-ejemplo `/saludar` y los de predicción.
+ejemplo `/saludar` y los de predicción, que cubren tanto una fila
+(`PeticionPrediccion` / `RespuestaPrediccion`) como un lote (`PeticionLote` /
+`RespuestaLote`). El lote reutiliza el esquema de una fila como elemento de su lista,
+así que el contrato de una vivienda está escrito una sola vez.
 
 El esquema de entrada de la predicción **no se escribe a mano**: se genera con
 `pydantic.create_model` a partir de la tabla de `app.columnas`, porque tres de las 79
@@ -194,6 +197,128 @@ PeticionPrediccion = create_model(
     __config__=ConfigDict(extra="forbid"),
     **_campos_de_la_fila_cruda(),
 )
+
+
+class PeticionLote(BaseModel):
+    """Cuerpo de `POST /predict_multiple_rows`: varias filas crudas en una petición.
+
+    Es un objeto con la clave `rows` y no un arreglo pelado en la raíz para que se
+    puedan agregar campos después —un alias de modelo, un identificador de lote— sin
+    cambiar la forma del cuerpo ni versionar el contrato otra vez.
+
+    La validación es **todo o nada**: si una sola fila no cumple el contrato, la petición
+    entera se rechaza con 422 y no se predice nada. Es coherente con
+    `/predict_one_row` y evita que el API acepte a medias algo que viola su contrato; el
+    detalle del error nombra el índice de cada fila que falló, de modo que el cliente
+    sepa exactamente qué corregir. La tolerancia por fila es para la **salida**, donde
+    el problema no es del cliente sino del modelo.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    rows: list[PeticionPrediccion] = Field(  # type: ignore[valid-type]
+        min_length=1,
+        description=(
+            "Las filas a predecir, una vivienda por elemento, cada una con las 79 "
+            "columnas crudas del dataset de Ames y un `Id` opcional. El máximo de "
+            "filas por petición lo fija el servicio (`MAXIMO_DE_FILAS`, 500 por "
+            "omisión) y pasarse es un 422 con `codigo` `lote_demasiado_grande`."
+        ),
+    )
+
+
+class ResultadoDeFila(BaseModel):
+    """El resultado de una fila del lote: su precio, o el motivo por el que no lo tiene.
+
+    `SalePrice` y `motivo` son mutuamente excluyentes: exactamente uno de los dos es
+    nulo. Un precio nulo nunca es un cero ni un valor de relleno, para que un cliente
+    descuidado no pueda sumarlo por accidente.
+    """
+
+    indice: int = Field(
+        description=(
+            "Posición de esta fila en el `rows` que se mandó, empezando en 0. Es la "
+            "forma de volver a la fila original cuando no se mandó `Id`."
+        ),
+        examples=[0],
+    )
+    Id: int | None = Field(
+        default=None,
+        description="El `Id` que mandó el cliente para esta fila, o nulo si no mandó.",
+        examples=[1461],
+    )
+    SalePrice: float | None = Field(
+        default=None,
+        description=(
+            "Precio de venta estimado en dólares, redondeado a centavos, o **nulo** si "
+            "la predicción no superó el control de calidad. En ese caso el porqué está "
+            "en `motivo`."
+        ),
+        examples=[117930.89],
+    )
+    motivo: str | None = Field(
+        default=None,
+        description=(
+            "Nulo cuando la fila está bien. Si no, qué comprobación falló: `nula`, "
+            "`no_finita`, `no_positiva` o `fuera_de_rango`, separadas por comas si "
+            "falló más de una."
+        ),
+        examples=[None],
+    )
+
+
+class ResumenDelLote(BaseModel):
+    """Recuento del lote, para no tener que recorrer los resultados para saber cómo fue."""
+
+    recibidas: int = Field(description="Cuántas filas traía la petición.", examples=[500])
+    coherentes: int = Field(
+        description="Cuántas filas tienen un precio utilizable.", examples=[499]
+    )
+    incoherentes: int = Field(
+        description="Cuántas filas volvieron con `SalePrice` nulo.", examples=[1]
+    )
+    motivos: dict[str, int] = Field(
+        default_factory=dict,
+        description=(
+            "Cuántas filas falló cada comprobación de calidad. Vacío si todas están "
+            "bien. Una fila que falla dos comprobaciones cuenta en las dos."
+        ),
+        examples=[{"fuera_de_rango": 1}],
+    )
+
+
+class RespuestaLote(BaseModel):
+    """Respuesta de `POST /predict_multiple_rows`.
+
+    Devuelve 200 aunque alguna fila no tenga precio: el lote se procesó, y qué filas
+    salieron mal está en `resultados` y contado en `resumen`. Un error de verdad —el
+    contrato incumplido, el registro caído, el pipeline perdiendo filas— no llega aquí,
+    sale como 422, 500 o 503 con la forma de `RespuestaError`.
+    """
+
+    uuid: UUID = Field(
+        description=(
+            "Identificador único de este lote, generado por el servicio. Es uno por "
+            "petición, no uno por fila: en el log identifica la llamada completa."
+        ),
+        examples=["3f2b9c1e-5d47-4a8e-9b0f-7c6d2e1a4b58"],
+    )
+    resultados: list[ResultadoDeFila] = Field(
+        description=(
+            "Un elemento por fila recibida, en el mismo orden en que llegaron. Siempre "
+            "tiene la misma longitud que el `rows` de la petición."
+        )
+    )
+    resumen: ResumenDelLote = Field(description="Recuento de cómo salió el lote.")
+    timestamp: datetime = Field(
+        description="Momento en que se solicitó el lote, en UTC (ISO 8601).",
+        examples=["2026-12-03T20:08:34Z"],
+    )
+
+    @field_serializer("timestamp")
+    def _serializar_timestamp(self, valor: datetime) -> str:
+        """Emite la estampa en ISO 8601 UTC. Ver `_iso_8601_utc`."""
+        return _iso_8601_utc(valor)
 
 
 class RespuestaPrediccion(BaseModel):

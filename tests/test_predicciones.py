@@ -1,4 +1,4 @@
-"""Pruebas de `POST /api/v1/predict_one_row`.
+"""Pruebas de `POST /api/v1/predict_one_row` y `POST /api/v1/predict_multiple_rows`.
 
 Las que necesitan el Model Registry se saltan solas: un clon recién hecho no tiene
 `mlflow.db`, y una suite que falle por eso no distingue entre "el código está mal" y
@@ -21,8 +21,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.columnas import NOMBRES_CRUDOS
+from app.configuracion import obtener_configuracion
 
 RUTA = "/api/v1/predict_one_row"
+RUTA_LOTE = "/api/v1/predict_multiple_rows"
 
 #: Una vivienda real del test de Kaggle: 79 columnas más el `Id`, con los nulos que
 #: trae el dataset (`Alley`, `MasVnrType`, `FireplaceQu`, `PoolQC`, `MiscFeature`).
@@ -352,3 +354,267 @@ class TestDocumentacion:
         esquema = cliente.get("/openapi.json").json()
         requeridos = set(esquema["components"]["schemas"]["PeticionPrediccion"]["required"])
         assert requeridos == set(NOMBRES_CRUDOS)
+
+
+def _lote(cuantas: int) -> dict[str, Any]:
+    """Un lote de `cuantas` copias de la fila cruda, con `Id` correlativo.
+
+    Las filas son la misma vivienda: lo que se prueba es el contrato del lote y el
+    recuento, no la variedad de los datos. El `Id` cambia para poder comprobar que cada
+    resultado vuelve emparejado con su fila.
+    """
+    return {"rows": [{**FILA_CRUDA, "Id": 1461 + i} for i in range(cuantas)]}
+
+
+class TestContratoDelLote:
+    """El cuerpo es un objeto con `rows`, y la entrada es todo o nada."""
+
+    def test_el_cuerpo_no_puede_ser_un_arreglo_pelado(self, cliente: TestClient) -> None:
+        """El contrato es un objeto, para poder crecer sin cambiar de forma."""
+        assert cliente.post(RUTA_LOTE, json=[FILA_CRUDA]).status_code == 422
+
+    def test_la_lista_vacia_es_422(self, cliente: TestClient) -> None:
+        """Un lote sin filas no es un lote: la biblioteca tampoco lo acepta."""
+        assert cliente.post(RUTA_LOTE, json={"rows": []}).status_code == 422
+
+    def test_una_clave_de_mas_en_la_raiz_es_422(self, cliente: TestClient) -> None:
+        """`extra="forbid"`: `{"rows": [...], "modo": "rapido"}` no se acepta en silencio."""
+        cuerpo = {**_lote(1), "modo": "rapido"}
+        assert cliente.post(RUTA_LOTE, json=cuerpo).status_code == 422
+
+    def test_una_fila_mala_rechaza_el_lote_entero(self, cliente: TestClient) -> None:
+        """Todo o nada: no se predice ninguna de las tres."""
+        cuerpo = _lote(3)
+        del cuerpo["rows"][1]["GrLivArea"]
+        respuesta = cliente.post(RUTA_LOTE, json=cuerpo)
+        assert respuesta.status_code == 422
+        assert "resultados" not in respuesta.json()
+
+    def test_el_detalle_nombra_el_indice_de_la_fila_mala(self, cliente: TestClient) -> None:
+        """Sin el índice, el cliente no sabe cuál de las 500 filas corregir."""
+        cuerpo = _lote(3)
+        del cuerpo["rows"][1]["GrLivArea"]
+        detalle = cliente.post(RUTA_LOTE, json=cuerpo).json()["detalle"]
+        assert "rows.1.GrLivArea" in detalle
+
+    def test_el_error_tiene_la_forma_del_api(self, cliente: TestClient) -> None:
+        cuerpo = cliente.post(RUTA_LOTE, json={"rows": []}).json()
+        assert set(cuerpo) == {"codigo", "mensaje", "detalle"}
+        assert cuerpo["codigo"] == "entrada_invalida"
+
+    def test_una_clave_desconocida_en_una_fila_es_422(self, cliente: TestClient) -> None:
+        cuerpo = {"rows": [{**FILA_CRUDA, "GrLivAra": 896.0}]}
+        assert cliente.post(RUTA_LOTE, json=cuerpo).status_code == 422
+
+    def test_get_no_esta_permitido(self, cliente: TestClient) -> None:
+        assert cliente.get(RUTA_LOTE).status_code == 405
+
+    def test_no_esta_montado_en_la_raiz(self, cliente: TestClient) -> None:
+        assert cliente.post("/predict_multiple_rows", json=_lote(1)).status_code == 404
+
+
+class TestLimiteDelLote:
+    """La cota de filas por petición, que existe porque el API no tiene límite de tasa."""
+
+    def test_el_maximo_por_defecto_son_500(self) -> None:
+        obtener_configuracion.cache_clear()
+        try:
+            assert obtener_configuracion().maximo_de_filas == 500
+        finally:
+            obtener_configuracion.cache_clear()
+
+    def test_pasarse_del_maximo_es_422_con_su_propio_codigo(
+        self, cliente_con_maximo_de_dos: TestClient
+    ) -> None:
+        """El `codigo` distingue este caso de una fila mal formada."""
+        respuesta = cliente_con_maximo_de_dos.post(RUTA_LOTE, json=_lote(3))
+        assert respuesta.status_code == 422
+        cuerpo = respuesta.json()
+        assert cuerpo["codigo"] == "lote_demasiado_grande"
+        assert "3" in cuerpo["detalle"] and "2" in cuerpo["detalle"]
+
+    def test_justo_en_el_maximo_se_acepta(
+        self, cliente_con_maximo_de_dos: TestClient, registro_disponible: bool
+    ) -> None:
+        """La cota es inclusiva: 2 filas con máximo 2 debe pasar."""
+        if not registro_disponible:
+            pytest.skip("requiere el Model Registry")
+        assert cliente_con_maximo_de_dos.post(RUTA_LOTE, json=_lote(2)).status_code == 200
+
+    def test_un_maximo_invalido_no_desactiva_el_limite(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`MAXIMO_DE_FILAS=cero` no debe dejar el servicio sin cota."""
+        monkeypatch.setenv("MAXIMO_DE_FILAS", "cero")
+        obtener_configuracion.cache_clear()
+        try:
+            assert obtener_configuracion().maximo_de_filas == 500
+        finally:
+            obtener_configuracion.cache_clear()
+
+    def test_un_maximo_de_cero_se_descarta(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Un máximo de 0 haría el endpoint inservible: se ignora."""
+        monkeypatch.setenv("MAXIMO_DE_FILAS", "0")
+        obtener_configuracion.cache_clear()
+        try:
+            assert obtener_configuracion().maximo_de_filas == 500
+        finally:
+            obtener_configuracion.cache_clear()
+
+
+class TestPrediccionDeLote:
+    """El camino feliz. Necesita el registro."""
+
+    @pytest.fixture
+    def respuesta(self, cliente: TestClient, registro_disponible: bool) -> dict[str, Any]:
+        if not registro_disponible:
+            pytest.skip("requiere el Model Registry")
+        respuesta = cliente.post(RUTA_LOTE, json=_lote(3))
+        assert respuesta.status_code == 200, respuesta.text
+        return respuesta.json()
+
+    def test_devuelve_un_resultado_por_fila(self, respuesta: dict[str, Any]) -> None:
+        assert len(respuesta["resultados"]) == 3
+
+    def test_los_indices_van_en_orden_desde_cero(self, respuesta: dict[str, Any]) -> None:
+        """El orden es parte del contrato: el cliente empareja por posición."""
+        assert [r["indice"] for r in respuesta["resultados"]] == [0, 1, 2]
+
+    def test_cada_fila_vuelve_con_su_id(self, respuesta: dict[str, Any]) -> None:
+        assert [r["Id"] for r in respuesta["resultados"]] == [1461, 1462, 1463]
+
+    def test_todos_los_precios_son_plausibles(self, respuesta: dict[str, Any]) -> None:
+        for resultado in respuesta["resultados"]:
+            assert PRECIO_MINIMO <= resultado["SalePrice"] <= PRECIO_MAXIMO
+
+    def test_una_fila_coherente_no_trae_motivo(self, respuesta: dict[str, Any]) -> None:
+        """`SalePrice` y `motivo` son mutuamente excluyentes."""
+        for resultado in respuesta["resultados"]:
+            assert resultado["motivo"] is None
+
+    def test_el_resumen_cuadra_con_los_resultados(self, respuesta: dict[str, Any]) -> None:
+        resumen = respuesta["resumen"]
+        assert resumen == {"recibidas": 3, "coherentes": 3, "incoherentes": 0, "motivos": {}}
+
+    def test_el_uuid_es_del_lote_y_es_valido(self, respuesta: dict[str, Any]) -> None:
+        assert UUID(respuesta["uuid"])
+
+    def test_la_estampa_es_iso_8601_en_utc(self, respuesta: dict[str, Any]) -> None:
+        estampa = respuesta["timestamp"]
+        assert estampa.endswith("Z")
+        assert datetime.strptime(estampa, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=UTC
+        ) <= datetime.now(UTC)
+
+    def test_un_lote_de_una_fila_funciona(
+        self, cliente: TestClient, registro_disponible: bool
+    ) -> None:
+        if not registro_disponible:
+            pytest.skip("requiere el Model Registry")
+        respuesta = cliente.post(RUTA_LOTE, json=_lote(1))
+        assert respuesta.status_code == 200
+        assert len(respuesta.json()["resultados"]) == 1
+
+    def test_da_el_mismo_precio_que_el_endpoint_de_una_fila(
+        self, cliente: TestClient, registro_disponible: bool
+    ) -> None:
+        """Dos caminos al mismo modelo no pueden dar dos precios para la misma vivienda."""
+        if not registro_disponible:
+            pytest.skip("requiere el Model Registry")
+        una = cliente.post(RUTA, json=FILA_CRUDA).json()["SalePrice"]
+        lote = cliente.post(RUTA_LOTE, json={"rows": [FILA_CRUDA]}).json()
+        assert lote["resultados"][0]["SalePrice"] == una
+
+    def test_sin_id_el_resultado_lo_devuelve_nulo(
+        self, cliente: TestClient, registro_disponible: bool
+    ) -> None:
+        """Sin `Id`, el `indice` es la única forma de volver a la fila original."""
+        if not registro_disponible:
+            pytest.skip("requiere el Model Registry")
+        respuesta = cliente.post(RUTA_LOTE, json={"rows": [_sin("Id")]}).json()
+        assert respuesta["resultados"][0]["Id"] is None
+        assert respuesta["resultados"][0]["indice"] == 0
+
+
+class TestCalidadPorFila:
+    """Una predicción incoherente marca su fila y no invalida las demás.
+
+    Los datos reales no producen predicciones fuera de rango, así que el caso se fuerza
+    sustituyendo la función de la biblioteca. Sin esto, la rama que distingue una fila
+    coherente de una que no lo es no se ejecutaría nunca en la suite, que es justo la
+    lógica que este endpoint agrega. No necesita el registro: el modelo se sustituye.
+    """
+
+    def test_la_fila_mala_vuelve_sin_precio_y_con_motivo(
+        self, cliente_con_prediccion_falsa: TestClient
+    ) -> None:
+        resultados = cliente_con_prediccion_falsa.post(RUTA_LOTE, json=_lote(3)).json()[
+            "resultados"
+        ]
+        assert resultados[1]["SalePrice"] is None
+        assert resultados[1]["motivo"] == "fuera_de_rango"
+
+    def test_las_filas_buenas_conservan_su_precio(
+        self, cliente_con_prediccion_falsa: TestClient
+    ) -> None:
+        """Lo que justifica `estricto=False`: no se descartan las predicciones buenas."""
+        resultados = cliente_con_prediccion_falsa.post(RUTA_LOTE, json=_lote(3)).json()[
+            "resultados"
+        ]
+        assert resultados[0]["SalePrice"] == 117930.89
+        assert resultados[2]["SalePrice"] == 117930.89
+        assert resultados[0]["motivo"] is None
+
+    def test_el_lote_sigue_siendo_200(self, cliente_con_prediccion_falsa: TestClient) -> None:
+        """Un 200 significa "el lote se procesó", no "todas las filas salieron bien"."""
+        assert cliente_con_prediccion_falsa.post(RUTA_LOTE, json=_lote(3)).status_code == 200
+
+    def test_el_resumen_cuenta_las_incoherentes(
+        self, cliente_con_prediccion_falsa: TestClient
+    ) -> None:
+        resumen = cliente_con_prediccion_falsa.post(RUTA_LOTE, json=_lote(3)).json()["resumen"]
+        assert resumen["recibidas"] == 3
+        assert resumen["coherentes"] == 2
+        assert resumen["incoherentes"] == 1
+
+    def test_el_resumen_desglosa_los_motivos(
+        self, cliente_con_prediccion_falsa: TestClient
+    ) -> None:
+        resumen = cliente_con_prediccion_falsa.post(RUTA_LOTE, json=_lote(3)).json()["resumen"]
+        assert resumen["motivos"] == {"fuera_de_rango": 1}
+
+    def test_una_fila_con_dos_motivos_cuenta_en_los_dos(
+        self, cliente_con_prediccion_de_dos_motivos: TestClient
+    ) -> None:
+        """`motivo` llega como "nula, no_positiva": el recuento debe separarlos."""
+        cuerpo = cliente_con_prediccion_de_dos_motivos.post(RUTA_LOTE, json=_lote(1)).json()
+        assert cuerpo["resumen"]["motivos"] == {"nula": 1, "no_positiva": 1}
+        assert cuerpo["resumen"]["incoherentes"] == 1
+        assert cuerpo["resultados"][0]["motivo"] == "nula, no_positiva"
+
+
+class TestDocumentacionDelLote:
+    """Lo que el OpenAPI declara tiene que ser lo que la ruta hace."""
+
+    def test_la_ruta_aparece_bajo_el_prefijo(self, cliente: TestClient) -> None:
+        assert RUTA_LOTE in cliente.get("/openapi.json").json()["paths"]
+
+    def test_el_lote_reutiliza_el_esquema_de_una_fila(self, cliente: TestClient) -> None:
+        """Si el contrato de una vivienda se escribiera dos veces, se desincronizaría."""
+        esquema = cliente.get("/openapi.json").json()
+        rows = esquema["components"]["schemas"]["PeticionLote"]["properties"]["rows"]
+        assert rows["items"]["$ref"].endswith("/PeticionPrediccion")
+
+    def test_declara_la_forma_de_error_del_api(self, cliente: TestClient) -> None:
+        esquema = cliente.get("/openapi.json").json()
+        for codigo in ("422", "500", "503"):
+            referencia = esquema["paths"][RUTA_LOTE]["post"]["responses"][codigo]["content"][
+                "application/json"
+            ]["schema"]["$ref"]
+            assert referencia.endswith("/RespuestaError")
+
+    def test_el_precio_del_resultado_admite_nulo(self, cliente: TestClient) -> None:
+        """Un cliente que lea el esquema debe saber que puede venir sin precio."""
+        esquema = cliente.get("/openapi.json").json()
+        precio = esquema["components"]["schemas"]["ResultadoDeFila"]["properties"]["SalePrice"]
+        assert {"type": "null"} in precio["anyOf"]
