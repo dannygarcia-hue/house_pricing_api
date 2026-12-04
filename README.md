@@ -4,9 +4,10 @@ Servicio HTTP que expone en línea el modelo de predicción de precios de vivien
 entrenado en [house_pricing](https://github.com/dannygarcia-hue/house_pricing).
 
 **Estado:** funcional. El servicio levanta, expone sus endpoints de operación
-(`/health`, `/ready`, `/version`), su documentación OpenAPI y **`POST
-/api/v1/predict_one_row`**, que predice el precio de una vivienda a partir de su fila
-cruda del dataset de Ames.
+(`/health`, `/ready`, `/version`), su documentación OpenAPI y dos endpoints de
+predicción: **`POST /api/v1/predict_one_row`** para una vivienda y **`POST
+/api/v1/predict_multiple_rows`** para un lote, los dos a partir de la fila cruda del
+dataset de Ames.
 
 ## Cómo obtiene el modelo
 
@@ -105,6 +106,7 @@ La documentación interactiva queda en <http://localhost:8000/docs> y el esquema
 | GET | `/version` | Versión del servicio, de Python, de las dependencias que importan y del modelo servido. |
 | GET | `/docs` · `/openapi.json` | Documentación y esquema, generados por FastAPI. |
 | POST | `/api/v1/predict_one_row` | Predice el precio de **una** vivienda. Cuerpo: la fila cruda con sus 79 columnas. |
+| POST | `/api/v1/predict_multiple_rows` | Predice un **lote**. Cuerpo: `{"rows": [...]}`, hasta 500 filas. |
 | POST | `/saludar` | Ejemplo de ruta. No toca el modelo ni el registro, así que funciona en un clon recién hecho. |
 
 ### Predecir
@@ -115,7 +117,9 @@ pipeline lo imputa—, pero la clave tiene que estar. De esas 79 columnas el mod
 30: el resto las descarta el pipeline, no el contrato del endpoint.
 
 ```bash
-curl -s -X POST localhost:8000/api/v1/predict_one_row   -H "Content-Type: application/json"   --data-binary @fila.json
+curl -s -X POST localhost:8000/api/v1/predict_one_row \
+  -H "Content-Type: application/json" \
+  --data-binary @ejemplos/una_fila.json
 ```
 
 ```json
@@ -135,6 +139,75 @@ modelado, no este servicio. No es un detalle de estilo: varios transformadores d
 pipeline operan por posición, así que unas columnas desordenadas darían predicciones
 plausibles y equivocadas, el peor tipo de error porque no se nota.
 
+### Predecir un lote
+
+El cuerpo es un objeto con la clave `rows`, una vivienda por elemento y hasta 500 filas
+(`MAXIMO_DE_FILAS`). Cada fila tiene el mismo contrato que en `/predict_one_row`.
+
+```bash
+curl -s -X POST localhost:8000/api/v1/predict_multiple_rows \
+  -H "Content-Type: application/json" \
+  --data-binary @ejemplos/lote_3_filas.json
+```
+
+```json
+{
+  "uuid": "fcb2ac3a-0c1f-410f-918d-d856b30f5eb1",
+  "resultados": [
+    { "indice": 0, "Id": 1461, "SalePrice": 117930.89, "motivo": null },
+    { "indice": 1, "Id": 1462, "SalePrice": 154461.27, "motivo": null },
+    { "indice": 2, "Id": 1463, "SalePrice": null, "motivo": "fuera_de_rango" }
+  ],
+  "resumen": {
+    "recibidas": 3, "coherentes": 2, "incoherentes": 1,
+    "motivos": { "fuera_de_rango": 1 }
+  },
+  "timestamp": "2026-12-04T00:49:32Z"
+}
+```
+
+Los resultados vienen **en el mismo orden** que las filas enviadas y siempre son tantos
+como filas se mandaron, así que se pueden emparejar por posición; `indice` lo hace
+explícito para cuando no se manda `Id`.
+
+**La entrada es todo o nada.** Si una sola fila no cumple el contrato, la petición entera
+se rechaza con 422 y no se predice nada; el detalle nombra la fila, por ejemplo
+`rows.4.GrLivArea: Field required`. Una fila mal formada es un error del cliente, y
+aceptar a medias una petición que viola el contrato se lo esconde.
+
+**La salida se marca por fila.** Una predicción que no supera el control de calidad vuelve
+con `SalePrice` en `null` y su `motivo`, sin invalidar las demás: abortar un lote de 500
+por una fila rara descarta 499 predicciones buenas. Por eso un **200 significa que el
+lote se procesó, no que todas las filas salieron bien** — eso se lee en `resumen`. Un
+`SalePrice` nulo nunca es un cero de relleno, para que no se pueda sumar por accidente.
+
+Medido en esta máquina con las primeras 500 filas de `data/raw/test.csv` (798 KB de
+JSON): **7.1 s la primera llamada** —ahí se carga el modelo— y **0.22 s las siguientes**.
+
+### Cuerpos de ejemplo
+
+En [`ejemplos/`](ejemplos/) hay tres cuerpos listos para pegar en Postman o pasar a
+`curl`, con las tres primeras viviendas reales de `data/raw/test.csv`:
+
+| Archivo | Endpoint | Respuesta |
+|---|---|---|
+| [`una_fila.json`](ejemplos/una_fila.json) | `/predict_one_row` | 200 · 117 930.89 USD |
+| [`lote_3_filas.json`](ejemplos/lote_3_filas.json) | `/predict_multiple_rows` | 200 · tres precios |
+| [`lote_con_error.json`](ejemplos/lote_con_error.json) | `/predict_multiple_rows` | 422 · le falta `GrLivArea` a la fila 1 |
+
+El tercero existe para ver el **todo o nada**: es el mismo lote con una columna borrada
+de la segunda fila, y ninguna de las tres se predice.
+
+Dos detalles que se notan al armar un cuerpo a mano desde el CSV. Los `null` son
+intencionales —`Alley`, `MasVnrType`, `FireplaceQu`, `PoolQC` y `MiscFeature` son `NA`
+en el dataset porque esa vivienda no tiene callejón ni chimenea—, y la clave debe estar
+presente aunque el valor sea nulo. Y las columnas numéricas van como número, no como
+texto: `"MSSubClass": 20.0`, no `"20"`. En el CSV todo es texto, así que es el error más
+fácil de cometer.
+
+En Postman: método **POST**, pestaña **Body** → **raw** → **JSON**, y pegar el contenido;
+o **binary** y seleccionar el archivo, que evita pegar 80 claves.
+
 ### Errores
 
 Todos tienen la misma forma, para que el cliente no tenga que adivinar:
@@ -145,7 +218,8 @@ Todos tienen la misma forma, para que el cliente no tenga que adivinar:
 
 | HTTP | `codigo` | Cuándo |
 |---|---|---|
-| 422 | `entrada_invalida` | Al cuerpo le falta una columna, sobra una clave o un valor es de otro tipo. |
+| 422 | `entrada_invalida` | Al cuerpo le falta una columna, sobra una clave o un valor es de otro tipo. En un lote, el detalle nombra el índice de la fila. |
+| 422 | `lote_demasiado_grande` | El lote trae más filas que `MAXIMO_DE_FILAS`. |
 | 500 | `salida_incoherente` | La predicción no superó el control de calidad: nula, no finita o fuera del rango plausible (10 000 – 1 500 000 USD). El endpoint se niega a devolver un número roto. |
 | 503 | `registro_no_alcanzable` · `modelo_no_disponible` · `biblioteca_no_disponible` | El proceso está vivo pero no puede predecir. Reintentar después. |
 
@@ -172,6 +246,7 @@ Ninguna es obligatoria. La lista completa, comentada, está en
 | `NIVEL_LOG` | `INFO` | Nivel de logging. |
 | `CARPETA_LOGS` | *(vacío)* | Si se define, duplica el log en un archivo con estampa de tiempo. |
 | `ORIGENES_PERMITIDOS` | *(vacío)* | Orígenes CORS separados por comas. Vacío = sin CORS. |
+| `MAXIMO_DE_FILAS` | `500` | Máximo de filas por petición en `/predict_multiple_rows`. Un valor inservible se descarta. |
 
 ---
 
@@ -192,12 +267,16 @@ house_pricing_api/
 │       ├── __init__.py
 │       ├── salud.py         /health, /ready, /version
 │       ├── saludo.py        /saludar, ruta de ejemplo
-│       └── predicciones.py  /api/v1/predict_one_row
+│       └── predicciones.py  /api/v1/predict_one_row y /predict_multiple_rows
 ├── tests/
 │   ├── conftest.py          Clientes de prueba, con y sin registro alcanzable
 │   ├── test_salud.py        Endpoints de operación
 │   ├── test_saludo.py       Ruta de ejemplo
 │   └── test_predicciones.py Contrato de entrada, forma del error y predicción
+├── ejemplos/                Cuerpos JSON de ejemplo para probar los endpoints
+│   ├── una_fila.json
+│   ├── lote_3_filas.json
+│   └── lote_con_error.json
 ├── .env.ejemplo             Plantilla de configuración, sin credenciales
 ├── Makefile                 instalar · servir · probar · lint · verificar
 ├── pyproject.toml           Configuración de ruff y pytest

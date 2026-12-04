@@ -10,13 +10,15 @@ proyecto `house_pricing` (Kaggle House Prices / Ames Iowa, regresión tabular).
 
 **Estado al 2026-12-03:** servicio funcional, verificado contra uvicorn y no solo con
 `TestClient`. Expone `/health`, `/ready`, `/version`, `/openapi.json`, `/docs`,
-`POST /saludar` y **`POST /api/v1/predict_one_row`**, que ya predice: la primera fila de
-`data/raw/test.csv` (`Id` 1461) vale 117 930.89 USD con el champion v1. 55 pruebas,
-`ruff` limpio.
+`POST /saludar`, **`POST /api/v1/predict_one_row`** y **`POST
+/api/v1/predict_multiple_rows`**, que ya predicen: la primera fila de
+`data/raw/test.csv` (`Id` 1461) vale 117 930.89 USD con el champion v1, y las primeras
+500 filas se predicen en un solo lote. 90 pruebas, `ruff` limpio.
 
 Los tiempos medidos, que conviene conocer antes de dudar de un cuelgue: la primera
 llamada a `/ready` tarda unos 4 s y la primera predicción unos 7 s, porque ahí se importa
-MLflow, se abre la base y se carga el modelo. Las siguientes, décimas de segundo.
+MLflow, se abre la base y se carga el modelo. Las siguientes, décimas de segundo: un lote
+de 500 filas tarda 0.22 s en caliente.
 
 Creado el 2026-11-26. Remoto:
 <https://github.com/dannygarcia-hue/house_pricing_api> (**público**).
@@ -104,6 +106,10 @@ Están razonadas en los docstrings de cada módulo y en el mensaje del primer co
 | Esas 79 columnas se **declaran en `app/columnas.py`**, no se leen de `../house_pricing` | Las dos fuentes posibles viven en el repo hermano, que no existe dentro de un contenedor: un esquema que dependiera de ellas se rompería al desplegar. El dataset de Ames es cerrado y sus columnas no cambian. Lo que **sí** se consulta en caliente es qué features pide el modelo, que salen de su firma en el registro |
 | El esquema de entrada se genera con **`pydantic.create_model`** | Tres columnas empiezan por dígito (`1stFlrSF`, `2ndFlrSF`, `3SsnPorch`) y no son identificadores válidos de Python |
 | Hay un manejador propio de **`RequestValidationError`** | Sin él FastAPI contesta el 422 con su forma por omisión, que no es la que el API declara en su OpenAPI, y repite el cuerpo entero dentro de `input`. La forma del error es del API, no de cada endpoint |
+| En el lote, la **entrada es todo o nada** y la **salida se marca por fila** | No es una inconsistencia: una fila mal formada es un error del cliente, y aceptarla a medias se lo esconde; una predicción implausible es un problema del modelo, y tirar 499 buenas por una mala no ayuda a nadie. Por eso `/predict_multiple_rows` usa `estricto=False` y `/predict_one_row` no |
+| El lote **reutiliza `PeticionPrediccion`** como elemento de su lista | El contrato de una vivienda queda escrito una sola vez. En el OpenAPI, `PeticionLote.rows.items` es un `$ref` al esquema de una fila |
+| Un `SalePrice` incoherente vuelve como **`null`, nunca como 0** | Un cero se puede sumar por accidente; un nulo revienta de inmediato. El motivo va al lado |
+| Hay una cota de filas por petición (**`MAXIMO_DE_FILAS`, 500**) | El API es público y no tiene autenticación ni límite de tasa: sin cota, una petición agota la memoria. No es una protección completa —el cuerpo ya se deserializó cuando se comprueba—, y el límite real al tamaño del cuerpo va con el pendiente de autenticación |
 
 ## 6. Convenciones
 
@@ -137,10 +143,10 @@ columnas crudas en vez de las 30 features leídas del repo hermano.
    escritor y el archivo es local: sirve para desarrollo, no para un servicio.
 3. **Autenticación y límite de tasa.** El API es público en el repositorio y no tiene
    ninguno de los dos.
-4. **Predicción por lotes.** El endpoint actual recibe una vivienda por petición. Para
-   varias, la biblioteca ya acepta una lista de registros; lo que falta es decidir el
-   contrato y qué hacer con una fila mala en medio del lote, que es justo el caso en que
-   `estricto=False` tiene sentido y el de una sola fila no.
+4. **Límite real al tamaño del cuerpo.** `MAXIMO_DE_FILAS` acota el trabajo del
+   modelo, no el del servidor: cuando se comprueba, el cuerpo ya se leyó y deserializó.
+   La cota de bytes va en el proxy o en la capa ASGI, y conviene resolverla junto con el
+   punto 3, porque es el mismo problema de exposición.
 
 ## 8. Qué no hacer
 
@@ -189,8 +195,11 @@ servidor de verdad. Así que hay que levantarlo y mandar una fila real:
 
 ```bash
 curl -s -X POST localhost:8000/api/v1/predict_one_row \
-  -H "Content-Type: application/json" --data-binary @fila.json | python -m json.tool
+  -H "Content-Type: application/json" --data-binary @ejemplos/una_fila.json | python -m json.tool
 ```
+
+Los tres cuerpos de `ejemplos/` sirven para esto sin tener que armar nada: uno de una
+fila, un lote de tres y un lote al que le falta una columna.
 
 Y comprobar también un error, no solo el camino feliz: al quitarle una columna al cuerpo,
 la respuesta debe ser un 422 con `codigo`, `mensaje` y `detalle` —la forma de
