@@ -117,7 +117,9 @@ pipeline lo imputa—, pero la clave tiene que estar. De esas 79 columnas el mod
 30: el resto las descarta el pipeline, no el contrato del endpoint.
 
 ```bash
-curl -s -X POST localhost:8000/api/v1/predict_one_row   -H "Content-Type: application/json"   --data-binary @fila.json
+curl -s -X POST localhost:8000/api/v1/predict_one_row \
+  -H "Content-Type: application/json" \
+  --data-binary @ejemplos/una_fila.json
 ```
 
 ```json
@@ -145,7 +147,7 @@ El cuerpo es un objeto con la clave `rows`, una vivienda por elemento y hasta 50
 ```bash
 curl -s -X POST localhost:8000/api/v1/predict_multiple_rows \
   -H "Content-Type: application/json" \
-  --data-binary @lote.json
+  --data-binary @ejemplos/lote_3_filas.json
 ```
 
 ```json
@@ -181,6 +183,30 @@ lote se procesó, no que todas las filas salieron bien** — eso se lee en `resu
 
 Medido en esta máquina con las primeras 500 filas de `data/raw/test.csv` (798 KB de
 JSON): **7.1 s la primera llamada** —ahí se carga el modelo— y **0.22 s las siguientes**.
+
+### Cuerpos de ejemplo
+
+En [`ejemplos/`](ejemplos/) hay tres cuerpos listos para pegar en Postman o pasar a
+`curl`, con las tres primeras viviendas reales de `data/raw/test.csv`:
+
+| Archivo | Endpoint | Respuesta |
+|---|---|---|
+| [`una_fila.json`](ejemplos/una_fila.json) | `/predict_one_row` | 200 · 117 930.89 USD |
+| [`lote_3_filas.json`](ejemplos/lote_3_filas.json) | `/predict_multiple_rows` | 200 · tres precios |
+| [`lote_con_error.json`](ejemplos/lote_con_error.json) | `/predict_multiple_rows` | 422 · le falta `GrLivArea` a la fila 1 |
+
+El tercero existe para ver el **todo o nada**: es el mismo lote con una columna borrada
+de la segunda fila, y ninguna de las tres se predice.
+
+Dos detalles que se notan al armar un cuerpo a mano desde el CSV. Los `null` son
+intencionales —`Alley`, `MasVnrType`, `FireplaceQu`, `PoolQC` y `MiscFeature` son `NA`
+en el dataset porque esa vivienda no tiene callejón ni chimenea—, y la clave debe estar
+presente aunque el valor sea nulo. Y las columnas numéricas van como número, no como
+texto: `"MSSubClass": 20.0`, no `"20"`. En el CSV todo es texto, así que es el error más
+fácil de cometer.
+
+En Postman: método **POST**, pestaña **Body** → **raw** → **JSON**, y pegar el contenido;
+o **binary** y seleccionar el archivo, que evita pegar 80 claves.
 
 ### Errores
 
@@ -247,6 +273,10 @@ house_pricing_api/
 │   ├── test_salud.py        Endpoints de operación
 │   ├── test_saludo.py       Ruta de ejemplo
 │   └── test_predicciones.py Contrato de entrada, forma del error y predicción
+├── ejemplos/                Cuerpos JSON de ejemplo para probar los endpoints
+│   ├── una_fila.json
+│   ├── lote_3_filas.json
+│   └── lote_con_error.json
 ├── .env.ejemplo             Plantilla de configuración, sin credenciales
 ├── Makefile                 instalar · servir · probar · lint · verificar
 ├── pyproject.toml           Configuración de ruff y pytest

@@ -195,8 +195,11 @@ servidor de verdad. Así que hay que levantarlo y mandar una fila real:
 
 ```bash
 curl -s -X POST localhost:8000/api/v1/predict_one_row \
-  -H "Content-Type: application/json" --data-binary @fila.json | python -m json.tool
+  -H "Content-Type: application/json" --data-binary @ejemplos/una_fila.json | python -m json.tool
 ```
+
+Los tres cuerpos de `ejemplos/` sirven para esto sin tener que armar nada: uno de una
+fila, un lote de tres y un lote al que le falta una columna.
 
 Y comprobar también un error, no solo el camino feliz: al quitarle una columna al cuerpo,
 la respuesta debe ser un 422 con `codigo`, `mensaje` y `detalle` —la forma de
